@@ -1,0 +1,1483 @@
+# fast-kalman
+
+> Fixed-size C++23 Kalman filters with nanobind Python bindings. Specialized for
+> tiny (1×1 through 8×8) state-space estimation — about 2 orders of magnitude
+> faster than OpenCV's `cv::KalmanFilter` on the small shapes that dominate
+> streaming finance, IMU sensor fusion, and per-pixel tracking. One ABI3
+> Python wheel per platform runs on CPython ≥ 3.12.
+
+The library has seven filter kinds (Linear, Adaptive, Extended,
+IteratedExtended, Unscented, Ensemble, plus a SoA Bank for K-symbol fan-out)
+and a runtime-sized fallback for any `(nx, nz)` outside the 9 Tier-1/Tier-2
+templated pairs.
+
+## Documentation
+
+- [docs/index.md](docs/index.md): Overview and navigation across all docs.
+- [docs/getting-started.md](docs/getting-started.md): Install, import, first filter (Python and C++).
+- [docs/python-api.md](docs/python-api.md): Full Python API reference. Every factory, class, property, and method.
+- [docs/cpp-api.md](docs/cpp-api.md): C++ API reference. Headers, templates, `Vec`/`Mat`/`Dyn` types.
+- [docs/filters.md](docs/filters.md): Catalog of the seven filter kinds and when to use each.
+- [docs/smoother.md](docs/smoother.md): RTS smoother and `smooth_with_bands` Gaussian confidence bands.
+- [docs/bank.md](docs/bank.md): `LinearKalmanFilterBank` — K independent filters in SoA layout for fan-out workloads.
+- [docs/tuning.md](docs/tuning.md): Estimating `Q`, `R`, and initial covariance from sample traces.
+- [docs/dispatch.md](docs/dispatch.md): Templated vs runtime-sized class dispatch; ISA backend selection at import.
+- [docs/build.md](docs/build.md): CMake options, multi-ISA wheel layout, abi3 conventions.
+- [docs/benchmarks.md](docs/benchmarks.md): Numbers vs `cv::KalmanFilter` for per-call and batched workloads.
+
+## Source-of-truth headers
+
+- [include/kalman/kalman.hpp](include/kalman/kalman.hpp): Fixed-size templated filters (`LinearKalmanFilter<NX,NZ>` etc.) plus the `Vec`/`Mat` types and free helpers.
+- [include/kalman/dynamic.hpp](include/kalman/dynamic.hpp): Runtime-sized counterparts (`DynLinearKalmanFilter`, …) backed by `std::vector<double>`.
+- [include/kalman/bank.hpp](include/kalman/bank.hpp): SoA `LinearKalmanFilterBank<NX,NZ>`.
+- [src/python/bindings.cpp](src/python/bindings.cpp): nanobind bindings. Per-call shape dispatch is in `construct_linear_dispatch` / `construct_adaptive_dispatch` / `construct_bank_dispatch`.
+- [python/kalman/__init__.py](python/kalman/__init__.py): Import-time SIMD backend selection via `goblin-cpu-features`; Python factory wrappers.
+
+## Optional
+
+- [CHANGELOG.md](CHANGELOG.md): Release-by-release API and performance notes.
+- [README.md](README.md): Project introduction and quick-start (overlaps `docs/getting-started.md`).
+- [benchmarks/](benchmarks/): Runnable benchmark scripts that produced the numbers in `docs/benchmarks.md`.
+- [tests/](tests/): Pytest suite. `test_filterpy_reference.py` cross-checks against the canonical `filterpy` implementation.
+- [examples/](examples/): Standalone runnable examples (stock-trades, etc.).
+
+---
+
+# fast-kalman — full documentation
+
+The remainder of this file inlines every doc page in `docs/` in nav order, separated by `---` rules.
+
+---
+
+## File: docs/index.md — Overview
+
+# fast-kalman
+
+Fixed-size C++23 Kalman filters with a nanobind Python binding. Same code
+underlies both APIs; the Python layer is a thin wrapper, not a reimplementation.
+
+## Project links
+
+| Resource | Use it for |
+| --- | --- |
+| [Project homepage](https://fast-kalman.dev/) | Positioning, headline results, and a compact technical overview |
+| [GitHub repository](https://github.com/bitaskald/fast-kalman) | Source, issues, examples, and reproducible benchmark harnesses |
+| [PyPI package](https://pypi.org/project/fast-kalman/) | Binary wheels and release metadata |
+| [Benchmark methods](benchmarks.md) | Full tables, commands, definitions, and caveats |
+
+## What's in this documentation
+
+| Page | Topic |
+| --- | --- |
+| [Getting started](getting-started.md) | Install, import, first filter |
+| [Dispatch](dispatch.md) | Templated vs runtime-sized classes, ISA backends |
+| [Python API](python-api.md) | Full Python API reference |
+| [C++ API](cpp-api.md) | C++ API reference |
+| [Filter catalog](filters.md) | The seven filter kinds and when to use each |
+| [Smoother](smoother.md) | RTS smoother and `smooth_with_bands` |
+| [Bank](bank.md) | `LinearKalmanFilterBank` for fan-out workloads |
+| [Tuning](tuning.md) | Estimating filter parameters from data |
+| [Build](build.md) | CMake options, multi-ISA wheels, abi3 |
+| [Benchmarks](benchmarks.md) | Numbers vs OpenCV `cv::KalmanFilter` |
+
+The [changelog](../CHANGELOG.md) at the repo root tracks API and performance
+changes per release.
+
+## What this library is for
+
+Small fixed-size state-space estimation. The library specializes hard for tiny
+matrices — `1×1` through `8×8` — and trades general-purpose flexibility for
+about two orders of magnitude of headroom against `cv::KalmanFilter` on the
+small shapes that dominate streaming finance, IMU sensor fusion, and per-pixel
+tracking. If your `nx` is in the hundreds, use Eigen.
+
+## API at a glance
+
+```python
+import kalman
+kf = kalman.LinearKalmanFilter(nx=2, nz=1)
+kf.H = [1.0, 0.0]
+result = kf.update_many(measurements, delta_t=dts, record_states=True)
+trajectory = result["states"]   # shape (N, 2), zero-copy numpy view
+```
+
+```cpp
+#include <kalman/kalman.hpp>
+kalman::LinearKalmanFilter<2, 1> kf;
+kf.H = {{1.0, 0.0}};
+for (double z : measurements) kf.update({z});
+```
+
+## Versioning + ABI
+
+- v0.3.0 introduced multi-ISA wheels and `Py_LIMITED_API` (abi3): a single
+  `cp312-abi3-<plat>` wheel runs on CPython 3.12, 3.13, 3.14, ... See
+  [Build](build.md).
+- The Python API is stable across the `0.3.x` line. The C++ headers are
+  versioned by directory and follow `SameMajorVersion` compatibility.
+
+---
+
+## File: docs/getting-started.md — Getting started
+
+# Getting started
+
+## Install (Python)
+
+```sh
+pip install fast-kalman
+```
+
+The wheel is `cp312-abi3-<plat>` and works on CPython ≥ 3.12 on Linux x86_64,
+aarch64 (Linux), arm64 (macOS), LoongArch64, and ppc64le. Non-x86 Linux variants
+are published in the project's GitHub Releases until PyPI supports them.
+
+At import time the package detects the host CPU and picks the best ISA-specific
+backend it ships:
+
+```python
+import kalman
+kalman.backend()
+# 'x86_v4' on AVX-512 hosts, 'x86_v3' on AVX2, 'generic' otherwise
+kalman.available_backends()
+# [(short_name, compiled_into_wheel, supported_by_host), ...]
+```
+
+See [Dispatch](dispatch.md) for the priority list.
+
+## Your first filter (Python)
+
+A constant-velocity 1D tracker (position + velocity, position-only measurement):
+
+```python
+import kalman, numpy as np
+
+kf = kalman.make_constant_velocity_1d(
+    initial_position=0.0,
+    initial_velocity=0.0,
+    dt=1.0,
+    position_variance=1.0,
+    velocity_variance=1.0,
+    process_position_variance=1e-4,
+    process_velocity_variance=1e-3,
+    measurement_variance=0.5,
+)
+
+measurements = np.array([1.0, 2.1, 3.0, 4.2, 5.0])
+result = kf.update_many(measurements, record_states=True)
+
+print(result["x"])         # final filtered [position, velocity]
+print(result["states"])    # shape (5, 2) trajectory
+```
+
+Same model, but updating one step at a time:
+
+```python
+kf = kalman.make_constant_velocity_1d(...)
+for z in measurements:
+    stats = kf.update([z])    # returns a lazy stats handle
+    if not stats:             # __bool__ is the .ok flag
+        # innovation covariance was singular this tick
+        ...
+```
+
+## Your first filter (C++)
+
+```cpp
+#include <kalman/kalman.hpp>
+
+kalman::LinearKalmanFilter<2, 1> kf{};
+kf.x = {{0.0, 0.0}};
+kf.P = kalman::Mat<2, 2>::identity();
+kf.F = {{1.0, 1.0, 0.0, 1.0}};
+kf.Q = {{1e-4, 0.0, 0.0, 1e-3}};
+kf.H = {{1.0, 0.0}};
+kf.R = {{0.5}};
+
+for (double z : measurements) {
+    kf.update({z});
+}
+```
+
+Build with CMake:
+
+```cmake
+find_package(kalman REQUIRED)
+target_link_libraries(my_app PRIVATE kalman::kalman)
+```
+
+The library is header-mostly; the `kalman::kalman` target also ships a small
+`.so` / `.a` for utilities like model-recommendation helpers.
+
+---
+
+## File: docs/filters.md — Filter catalog
+
+# Filter catalog
+
+Seven filter kinds; pick by what your model can promise.
+
+| Filter | Use when |
+| --- | --- |
+| `LinearKalmanFilter` | `x_{t+1} = F x_t + w`, `z_t = H x_t + v`. Closed-form Gaussian. |
+| `AdaptiveKalmanFilter` | Linear, but `R` is unknown and drifts. |
+| `ExtendedKalmanFilter` | Nonlinear `f(x)` / `h(x)`, you can supply Jacobians. |
+| `IteratedExtendedKalmanFilter` | EKF, but the measurement is nonlinear enough that one linearization underfits. |
+| `UnscentedKalmanFilter` | Nonlinear and you don't want to write Jacobians, or moderate state dim where deterministic sigma points are tractable. |
+| `EnsembleKalmanFilter` | Nonlinear, very high state dim where sigma points are too expensive — but the binding only exposes ensemble_size=8 right now. |
+| `LinearKalmanFilterBank` | K independent linear filters with shared dynamics — basket of symbols, multi-channel detector, per-pixel tracker. See [Bank](bank.md). |
+
+## `LinearKalmanFilter`
+
+```python
+kf = kalman.LinearKalmanFilter(nx, nz)
+kf.F = [...]; kf.Q = [...]; kf.H = [...]; kf.R = [...]
+kf.x = [...]; kf.P = [...]
+result = kf.update_many(measurements)
+```
+
+The fast path. For shapes the compiler can autovectorize (the 9 kept Tier 1 +
+Tier 2 pairs), the C++ per-tick cost is in the tens of nanoseconds; everything
+else falls through to a runtime-sized `_DynLinearKalmanFilter` that's still C++
+but ~2-5× slower per tick.
+
+### `predict_kinematic` / per-tick `delta_t`
+
+When `nx == 2*nz` or `nx == 3*nz` and you pass `delta_t=...` to `update` or
+`update_many`, the templated filter advances `P` via row-shear / column-shear
+ops that exploit the structure of `F` — about 5 multiplies per cell instead of
+the full 8-multiply matmul. The runtime `_DynLinearKalmanFilter` doesn't have
+this specialization yet; passing `delta_t` to it raises `ValueError`.
+
+## `AdaptiveKalmanFilter`
+
+`R` is updated online by exponentially smoothing the innovation outer product:
+
+```
+R ← forgetting · R + (1 − forgetting) · y yᵀ
+```
+
+with the diagonal of `R` floored at `min_variance` to avoid collapse.
+`forgetting` close to 1.0 → slowly adapting (long memory); close to 0.5 →
+quickly adapting. Defaults to 0.95.
+
+Useful when the sensor noise floor varies over time and you don't want to tune
+`R` against a calibration set.
+
+## `ExtendedKalmanFilter`
+
+```python
+ekf = kalman.ExtendedKalmanFilter(nx, nz)
+ekf.predict(transition, transition_jacobian)
+ekf.correct(z, measurement, measurement_jacobian)
+```
+
+Callbacks receive a 1-D numpy view of the state and return either a 1-D vector
+(`transition`, `measurement`) or a 2-D matrix (Jacobians). The library calls
+them once per `predict` and once per `correct`.
+
+`update_many(measurements, transition, transition_jacobian, measurement, measurement_jacobian)`
+loops in C++ — each tick still costs one transition and one measurement Python
+callback, but the loop overhead between them is gone.
+
+## `IteratedExtendedKalmanFilter`
+
+Same callbacks as EKF. The correction step performs Gauss-Newton refinement:
+
+```python
+iekf.correct(z, measurement, measurement_jacobian,
+             max_iterations=5, tolerance=1e-10)
+```
+
+Each iteration re-evaluates `h(x)` and `H(x)` at the latest estimate and
+applies a damped linear update. Useful when the measurement is highly
+nonlinear near the estimate (range-bearing at close range, log-pose
+manifolds, etc.).
+
+## `UnscentedKalmanFilter`
+
+Two callback styles, switchable per call:
+
+### Per-sample (one Python callback per sigma point)
+
+```python
+ukf = kalman.UnscentedKalmanFilter(nx, nz)
+ukf.predict(transition, jitter=1e-9)
+ukf.correct(z, measurement, jitter=1e-9)
+ukf.update_many(measurements, transition, measurement)
+```
+
+The library invokes `transition(sigma_i)` and `measurement(sigma_i)` once for
+each of the `2 * nx + 1` sigma points per step. Simple to write.
+
+### Batched (one Python callback per step)
+
+```python
+def transition_batch(sigmas):     # sigmas: (2*nx+1, nx) numpy view
+    return f(sigmas)              # return: (2*nx+1, nx) numpy array
+
+def measurement_batch(sigmas):
+    return h(sigmas)              # return: (2*nx+1, nz)
+
+ukf.predict_batch(transition_batch)
+ukf.correct_batch(z, measurement_batch)
+ukf.update_many_batch(measurements, transition_batch, measurement_batch)
+```
+
+One Python call per step — much faster when the callback can vectorize over
+the sigma-point axis with numpy / numba / cython. Algebraically identical to
+the per-sample form.
+
+### Sigma-point parameters
+
+`alpha`, `beta`, `kappa` are r/w properties. Defaults: `alpha=1e-3`,
+`beta=2.0`, `kappa=0.0` — the conventional choice for Gaussian state.
+
+## `EnsembleKalmanFilter`
+
+8-member deterministic EnKF. Members are initialized by the user (or by the
+`EnsembleKalmanTuner`). Per-step:
+
+```python
+enkf.predict(transition)                                  # per-member callbacks
+enkf.correct_deterministic(z, measurement)
+# or
+enkf.predict_batch(transition_batch)                       # (8, nx) → (8, nx)
+enkf.correct_deterministic_batch(z, measurement_batch)
+enkf.update_many_batch(measurements, transition_batch, measurement_batch)
+```
+
+The deterministic correct does **not** perturb measurements with noise; it uses
+the analytic `K = Pxy Pyy⁻¹` form. This is the right choice for small
+ensembles where stochastic perturbation would dominate the signal.
+
+`ensemble_size` is fixed at 8 in the Python binding. The templated C++
+`EnsembleKalmanFilter<NX, NZ, M>` supports any `M`, but the Python wheel only
+exposes `M=8`.
+
+## `RangeBearingEKF2D`
+
+Specialized EKF for 2D position tracking against a fixed landmark:
+
+```python
+ekf = kalman.RangeBearingEKF2D(
+    dt=1.0, landmark_x=0.0, landmark_y=0.0,
+    x=[px, py, vx, vy],
+    P=[...], Q=[...], R=[...],
+)
+```
+
+State is `(px, py, vx, vy)`, measurement is `(range, bearing)`. Constant
+velocity assumed; per-tick `delta_t` not yet supported. `update_many(measurements)`
+batches in C++.
+
+---
+
+## File: docs/python-api.md — Python API
+
+# Python API reference
+
+All names live under `kalman` after `import kalman`. The factories return either
+a templated `_LinearKalmanFilter_NX_NZ` or a runtime `_DynLinearKalmanFilter`
+based on the shape ([Dispatch](dispatch.md)); both expose the same surface.
+
+`x`, `P`, `F`, `Q`, `H`, `R` are read/write properties exchanged as flat
+row-major Python lists or 1-D numpy arrays. Methods that take measurements
+accept either a flat sequence of length `N * NZ` or anything `numpy.asarray()`
+will turn into a `(N, NZ)` or `(N,)` array.
+
+## Module-level helpers
+
+### `backend() -> str`
+
+Returns the short name of the SIMD backend chosen at import time. One of
+`"avx512"`, `"avx2"`, `"avx"`, `"linux_aarch64_sve"`, `"linux_aarch64_asimd"`,
+`"macos_arm64_neon"`, `"loongarch_lasx"`, `"loongarch_lsx"`,
+`"powerpc64_vsx"`, or `"generic"`.
+
+### `available_backends() -> list[tuple[str, bool, bool]]`
+
+Returns `[(name, compiled_into_wheel, runtime_available_on_host), ...]` for
+every backend in the priority list. Useful for "why is generic running when I
+expected v4" diagnosis.
+
+### `version() -> str`
+
+Returns the C++ core version string.
+
+### `supported_dimensions() -> list[int]`
+
+Returns the list of dimensions `[1..8]`. Historical — the runtime fallback now
+handles anything.
+
+### `smooth_with_bands(kf, measurements, *, levels=(0.95,), delta_t=None, measurement_variance=None, eps=1e-15) -> dict`
+
+Runs `kf.smooth(...)` and adds per-step Gaussian confidence bands at each
+requested coverage level. See [Smoother](smoother.md).
+
+## Factories
+
+### `LinearKalmanFilter(nx, nz, x=None, P=None, F=None, Q=None, H=None, R=None)`
+
+Linear Kalman filter `x_{t+1} = F x_t + w`, `z_t = H x_t + v`. Returns a
+templated class for the 9 kept shapes, otherwise the runtime fallback.
+
+### `AdaptiveKalmanFilter(nx, nz, x=None, P=None, F=None, Q=None, H=None, R=None, forgetting=None, min_variance=None)`
+
+Linear filter with an online R estimate. Same shape API as `LinearKalmanFilter`
+plus `forgetting ∈ (0, 1]` (smoothing of the running R estimate; lower = more
+adaptive) and `min_variance` (floor for diagonal of R).
+
+### `ExtendedKalmanFilter(nx, nz, x=None, P=None, Q=None, R=None)`
+
+EKF with Python callbacks per step. Always returns the runtime
+`_DynExtendedKalmanFilter`. See [Filter catalog](filters.md#extendedkalmanfilter).
+
+### `IteratedExtendedKalmanFilter(nx, nz, x=None, P=None, Q=None, R=None)`
+
+EKF with Gauss-Newton refinement in the correction step. Always Dyn.
+
+### `UnscentedKalmanFilter(nx, nz, x=None, P=None, Q=None, R=None, alpha=1e-3, beta=2.0, kappa=0.0)`
+
+UKF with sigma-point propagation. Always Dyn.
+
+### `EnsembleKalmanFilter(nx, nz, ensemble_size=8, members=None, R=None)`
+
+8-member deterministic EnKF. `ensemble_size` currently fixed at 8. Always Dyn.
+
+### `LinearKalmanFilterBank(nx, nz, K, x=None, P=None, F=None, Q=None, H=None, R=None)`
+
+`K` independent linear filters sharing `F`, `Q`, `H` with per-symbol `x`, `P`,
+`R`. SoA storage internally; properties exchange flat `(K, NX)`-major layouts.
+Returns templated for the 9 kept shapes, runtime fallback otherwise. See
+[Bank](bank.md).
+
+### `RangeBearingEKF2D(dt=1.0, landmark_x=0.0, landmark_y=0.0, x=None, P=None, Q=None, R=None)`
+
+Tracking-flavored EKF for `[px, py, vx, vy]` state and `[range, bearing]`
+measurement against a fixed landmark.
+
+### `make_scalar_random_walk(initial_value, initial_variance, process_variance, measurement_variance)`
+
+Convenience constructor returning a configured `LinearKalmanFilter(1, 1)`.
+
+### `make_constant_velocity_1d(initial_position, initial_velocity, dt, position_variance, velocity_variance, process_position_variance, process_velocity_variance, measurement_variance)`
+
+Convenience constructor returning a configured `LinearKalmanFilter(2, 1)`.
+
+### `make_constant_acceleration_1d(initial_position, initial_velocity, initial_acceleration, dt, position_variance, velocity_variance, acceleration_variance, process_position_variance, process_velocity_variance, process_acceleration_variance, measurement_variance)`
+
+Convenience constructor returning a configured `LinearKalmanFilter(3, 1)`.
+
+## `LinearKalmanFilter` / `_DynLinearKalmanFilter`
+
+### Properties
+
+| Name | Shape | R/W |
+| --- | --- | --- |
+| `nx` | `int` | read-only |
+| `nz` | `int` | read-only |
+| `x` | `(nx,)` | r/w |
+| `P` | `(nx, nx)` | r/w |
+| `F` | `(nx, nx)` | r/w |
+| `Q` | `(nx, nx)` | r/w |
+| `H` | `(nz, nx)` | r/w |
+| `R` | `(nz, nz)` | r/w |
+| `last` | dict-like `UpdateStats` | read-only |
+
+### Methods
+
+#### `predict(delta_t=None)`
+
+Advances `x ← F x`, `P ← F P Fᵀ + Q`. If `delta_t` is set and
+`nx == 2*nz` or `nx == 3*nz`, runs the kinematic predict that exploits the
+shear structure of `F` (templated path only).
+
+#### `correct(z, eps=1e-15) -> UpdateStatsHandle`
+
+Applies one measurement. Returns a lazy stats handle (see below). Raises
+nothing on a singular innovation covariance; check `stats.ok`.
+
+#### `update(z, delta_t=None, measurement_variance=None, eps=1e-15) -> UpdateStatsHandle`
+
+`predict() + correct(z)` in one call. Per-tick `delta_t` requires
+`nx == 2*nz` or `nx == 3*nz`. Per-tick `measurement_variance` accepts a scalar
+for `nz=1` or a `(nz, nz)` matrix otherwise.
+
+#### `update_many(measurements, delta_t=None, measurement_variance=None, record_states=False, return_stats=False, eps=1e-15) -> dict`
+
+Loops `update(z)` in C++. Releases the GIL when `return_stats=False`.
+
+Result keys:
+
+- `"count"`: number of ticks processed.
+- `"ok"`: `False` if any tick had a singular `S`.
+- `"x"`, `"P"`, `"last"`: final state, covariance, and last-tick stats.
+- `"states"` (if `record_states=True`): `(N, nx)` numpy view, zero-copy on the
+  templated path.
+- `"stats"` (if `return_stats=True`): list of per-tick stats handles.
+
+On the runtime `_DynLinearKalmanFilter`, `delta_t=` and `measurement_variance=`
+raise `ValueError` — that path doesn't have kinematic specialization yet.
+
+#### `smooth(measurements, delta_t=None, measurement_variance=None, record_covariances=False, eps=1e-15) -> dict`
+
+Forward filter pass + backward RTS pass. See [Smoother](smoother.md).
+
+#### `smooth_with_bands(measurements, levels=(0.95,), delta_t=None, measurement_variance=None, eps=1e-15) -> dict`
+
+`smooth(...)` plus per-step Gaussian confidence bands at each level.
+
+## `AdaptiveKalmanFilter` / `_DynAdaptiveKalmanFilter`
+
+Same properties as `LinearKalmanFilter`, plus:
+
+| Name | Type | R/W |
+| --- | --- | --- |
+| `forgetting` | `float` in `(0, 1]` | r/w |
+| `min_variance` | `float` | r/w |
+| `kf` | underlying `LinearKalmanFilter` view | read-only |
+
+Methods mirror `LinearKalmanFilter`; the running `R` estimate updates on each
+`correct()` / `update()`.
+
+## `ExtendedKalmanFilter` / `_DynExtendedKalmanFilter`
+
+### Methods
+
+```python
+def predict(transition, jacobian)
+def correct(z, measurement, jacobian, eps=1e-15) -> stats
+def update(z, transition, transition_jacobian, measurement, measurement_jacobian, eps=1e-15) -> stats
+def update_many(measurements, transition, transition_jacobian, measurement, measurement_jacobian, return_stats=False, eps=1e-15) -> dict
+```
+
+Callbacks take a 1-D numpy view of the state and return either a 1-D vector or
+a 2-D matrix. See [Filter catalog](filters.md#extendedkalmanfilter) for shapes.
+
+## `IteratedExtendedKalmanFilter` / `_DynIteratedExtendedKalmanFilter`
+
+Same signature as EKF, with extra `max_iterations` and `tolerance` arguments on
+`correct` / `update` / `update_many`.
+
+## `UnscentedKalmanFilter` / `_DynUnscentedKalmanFilter`
+
+Two callback styles:
+
+- **Per-sample**: `predict(transition, jitter=…)`, `correct(z, measurement, jitter=…, eps=…)`. The library
+  calls the Python callback once per sigma point (so `2*nx + 1` calls per
+  `predict`).
+- **Batched**: `predict_batch(transition_batch, jitter=…)`,
+  `correct_batch(z, measurement_batch, jitter=…, eps=…)`. The callback gets a
+  `(2nx+1, nx)` numpy view and returns a `(2nx+1, nx)` (or `(2nx+1, nz)`)
+  numpy array — one Python call per `predict` / `correct`.
+
+`update_many(measurements, transition, measurement, …)` and
+`update_many_batch(measurements, transition_batch, measurement_batch, …)` loop
+the matching style.
+
+Sigma-point parameters `alpha`, `beta`, `kappa` are read/write properties.
+
+## `EnsembleKalmanFilter` / `_DynEnsembleKalmanFilter`
+
+`ensemble_size` is fixed at 8. Properties:
+
+| Name | Shape | R/W |
+| --- | --- | --- |
+| `members` | `(8, nx)` | r/w |
+| `x` | `(nx,)` | read-only |
+| `P` | `(nx, nx)` | read-only |
+| `R` | `(nz, nz)` | r/w |
+| `last` | stats handle | read-only |
+
+Methods:
+
+```python
+def recompute_mean_covariance()
+def predict(transition)
+def correct_deterministic(z, measurement, eps=1e-15) -> stats
+def predict_batch(transition_batch)
+def correct_deterministic_batch(z, measurement_batch, eps=1e-15) -> stats
+def update_many_batch(measurements, transition_batch, measurement_batch, return_stats=False, eps=1e-15) -> dict
+```
+
+## `LinearKalmanFilterBank` / `_DynLinearKalmanFilterBank`
+
+K independent linear filters sharing `F`, `Q`, `H`. Per-symbol `x`, `P`, `R`.
+See [Bank](bank.md) for the full layout and benchmark numbers.
+
+Quick reference:
+
+| Property | Shape | R/W |
+| --- | --- | --- |
+| `nx`, `nz`, `K` | `int` | read-only |
+| `x` | `(K, nx)` flat | r/w |
+| `P` | `(K, nx, nx)` flat | r/w |
+| `R` | `(K, nz, nz)` flat | r/w |
+| `F`, `Q`, `H` | shared, same shapes as `LinearKalmanFilter` | r/w |
+
+Methods:
+
+```python
+def predict(delta_t=None)
+def update(z) | def correct(z, eps=1e-15)     # Dyn only
+def update_many(measurements, delta_t=None, measurement_variance=None, record_states=False, eps=1e-15) -> dict
+```
+
+`measurements` is shape `(N, K, nz)` flat. `record_states=True` returns a
+`(N, K, nx)` numpy view as `result["states"]`.
+
+## `UpdateStatsHandle` (return type of `correct`, `update`, `kf.last`)
+
+Lazy view over the per-call statistics. Accessed by attribute or by dict-style
+lookup. Implements `__bool__` (the `.ok` flag) so `if not kf.update(z):` works.
+
+| Field | Type |
+| --- | --- |
+| `ok` | `bool` |
+| `nis` | `float` (normalized innovation squared) |
+| `innovation` | `list[float]` of length `nz` |
+| `S` | `list[list[float]]` (`nz × nz`) |
+| `K` | `list[list[float]]` (`nx × nz`) |
+| `to_dict()` | `dict` |
+
+The lists are materialized lazily, so `stats.ok` is a fast attribute read.
+
+---
+
+## File: docs/cpp-api.md — C++ API
+
+# C++ API reference
+
+Header-mostly, C++23, no external dependencies. The Python binding compiles the
+same headers without modification.
+
+```cpp
+#include <kalman/kalman.hpp>      // fixed-size templates
+#include <kalman/dynamic.hpp>     // runtime-sized classes (Dyn*)
+#include <kalman/bank.hpp>        // LinearKalmanFilterBank
+```
+
+Namespace: `kalman` (alias `rk` inside `bindings.cpp`).
+
+## Types
+
+### `Scalar`
+
+`using Scalar = double;` Always `double`. Float32 is not in scope.
+
+### `Vec<N>` / `Mat<R, C>`
+
+Fixed-size column-vector / row-major matrix, naturally aligned (no
+`alignas(64)` — see CHANGELOG v0.3.0). Underlying storage is
+`std::array<Scalar, R * C>`.
+
+```cpp
+kalman::Vec<3> v{1.0, 2.0, 3.0};       // aggregate init
+kalman::Mat<2, 2> m{1, 0,  0, 1};       // row-major
+m(0, 1) = 0.5;                          // operator(row, col)
+auto t = kalman::transpose(m);
+auto p = m * v;                         // matmul
+```
+
+Free helpers in `<kalman/kalman.hpp>`:
+
+- `transpose(A)`, `inverse(A, out, eps) -> bool`, `cholesky_lower(A, out) -> bool`
+- `mul_AB_T(A, B)` → `A · Bᵀ`, `mul_AT_B(A, B)` → `Aᵀ · B`
+- `outer(u, v)` → rank-1 product
+- `symmetrize(M)`, `floor_diagonal(M, floor)`, `joseph_covariance(P, K, H, R)`
+
+### `DynVec` / `DynMat`
+
+Runtime-sized counterparts in `<kalman/dynamic.hpp>`. Storage is
+`std::vector<Scalar>`. Same operator surface (`(i, j)`, `*`, `+`, `-`,
+`transpose`, `inverse`, `symmetrize`).
+
+## Filters
+
+### `LinearKalmanFilter<NX, NZ>`
+
+```cpp
+template <std::size_t NX, std::size_t NZ>
+struct LinearKalmanFilter {
+    Vec<NX> x{};
+    Mat<NX, NX> P = Mat<NX, NX>::identity();
+    Mat<NX, NX> F = Mat<NX, NX>::identity();
+    Mat<NX, NX> Q{};
+    Mat<NZ, NX> H{};
+    Mat<NZ, NZ> R = Mat<NZ, NZ>::identity();
+    UpdateStats<NX, NZ> last{};
+
+    void predict() noexcept;
+    void predict_kinematic(Scalar dt) noexcept;     // NX == 2*NZ or 3*NZ only
+    UpdateStats<NX, NZ> correct(const Vec<NZ>& z, Scalar eps = kDefaultEps);
+    UpdateStats<NX, NZ> update(const Vec<NZ>& z, Scalar eps = kDefaultEps);
+    UpdateStats<NX, NZ> update(const Vec<NZ>& z, Scalar dt, Scalar eps = kDefaultEps);
+};
+```
+
+`correct` dispatches to `scalar_correct` when `NZ == 1`, using the rank-1 form
+`P -= k · vᵀ` (see CHANGELOG). For `NZ > 1` it uses the standard form
+`P -= K · (H · P)`. `joseph_covariance(...)` is still available if you want the
+symmetric Joseph form for stability over the standard form.
+
+`predict_kinematic(dt)` updates `P` in place via row-shear / column-shear
+operations that exploit the kinematic block structure of `F`. Only legal when
+`NX == 2*NZ` (constant velocity) or `NX == 3*NZ` (constant acceleration).
+
+### `AdaptiveKalmanFilter<NX, NZ>`
+
+Wraps a `LinearKalmanFilter<NX, NZ>` (accessible as `.kf`) and updates `R`
+online with an exponential forgetting factor:
+
+```cpp
+template <std::size_t NX, std::size_t NZ>
+struct AdaptiveKalmanFilter {
+    LinearKalmanFilter<NX, NZ> kf;
+    Scalar forgetting = 0.95;
+    Scalar min_variance = 1e-6;
+
+    UpdateStats<NX, NZ> correct(const Vec<NZ>& z, Scalar eps = kDefaultEps);
+    UpdateStats<NX, NZ> update(const Vec<NZ>& z, Scalar eps = kDefaultEps);
+};
+```
+
+### `ExtendedKalmanFilter<NX, NZ>`
+
+Callback-templated; predict/correct accept callables.
+
+```cpp
+template <std::size_t NX, std::size_t NZ>
+struct ExtendedKalmanFilter {
+    Vec<NX> x{};
+    Mat<NX, NX> P, Q;
+    Mat<NZ, NZ> R;
+    UpdateStats<NX, NZ> last{};
+
+    template <class TransitionFn, class JacobianFn>
+    void predict(TransitionFn&&, JacobianFn&&);
+
+    template <class MeasurementFn, class JacobianFn>
+    UpdateStats<NX, NZ> correct(const Vec<NZ>& z, MeasurementFn&&, JacobianFn&&,
+                                Scalar eps = kDefaultEps);
+};
+```
+
+### `IteratedExtendedKalmanFilter<NX, NZ>`
+
+Like EKF; `correct` takes `max_iterations` and `tolerance` for Gauss-Newton
+refinement.
+
+### `UnscentedKalmanFilter<NX, NZ>`
+
+Carries sigma-point weights (`wm`, `wc`) and parameters (`alpha`, `beta`,
+`kappa`). `predict` / `correct` are template methods on a callable. See
+`include/kalman/kalman.hpp` for the precise signatures.
+
+### `EnsembleKalmanFilter<NX, NZ, EnsembleSize>`
+
+Deterministic 8-member ensemble. The Python binding only exposes
+`EnsembleSize == 8` so that's the de-facto contract.
+
+### `LinearKalmanFilterBank<NX, NZ>`
+
+K-independent bank of `LinearKalmanFilter<NX, NZ>` with shared `F`, `Q`, `H`
+and per-symbol `x`, `P`, `R`. Internal storage is **SoA, k-inner**:
+
+```
+x[i, k]      = x_data[i * K + k]      // component i of filter k
+P[i, j, k]   = P_data[(i * NX + j) * K + k]
+R[i, j, k]   = R_data[(i * NZ + j) * K + k]
+```
+
+This makes `predict()` and `correct()` vectorize across the K axis. The
+scalar-NZ correct uses a rank-1 update for the full `K`-batch; for `NZ > 1`
+the binding falls back to a per-filter loop.
+
+```cpp
+template <std::size_t NX, std::size_t NZ>
+class LinearKalmanFilterBank {
+    Mat<NX, NX> F, Q;
+    Mat<NZ, NX> H;
+
+    void predict() noexcept;
+    void predict_kinematic(Scalar dt) noexcept;
+    void correct(const Scalar* z) noexcept;         // shape (NZ, K), k-inner
+    void update(const Scalar* z) noexcept;
+};
+```
+
+### `DynLinearKalmanFilter`, `DynAdaptiveKalmanFilter`, `DynExtendedKalmanFilter`, `DynIteratedExtendedKalmanFilter`, `DynUnscentedKalmanFilter`, `DynEnsembleKalmanFilter`, `DynLinearKalmanFilterBank`
+
+Runtime-sized counterparts in `<kalman/dynamic.hpp>`. Same algorithm, same
+behavior; loops bound at runtime over `nx`, `nz`. The Python binding picks Dyn
+for any `(nx, nz)` outside the 9 templated pairs — see [Dispatch](dispatch.md).
+
+These classes accept `(nx, nz)` (and `(K)` for the bank) at construction:
+
+```cpp
+kalman::DynLinearKalmanFilter kf(7, 3);   // nx=7, nz=3
+kf.x = kalman::DynVec(7);
+kf.H = kalman::DynMat(3, 7);
+```
+
+## Utilities
+
+```cpp
+LinearRecommendation linear_recommendation(
+    const std::vector<double>& samples, std::size_t count,
+    std::size_t nx, std::size_t nz, double dt,
+    const std::string& model, double minimum_variance,
+    const std::vector<double>& delta_t);
+```
+
+Heuristic estimator for `Q` and `R` from a sample trace. Returns a struct
+containing recommended covariances + a fitted `(F, Q, H, R)`. The Python tuner
+classes (`LinearKalmanTuner`, ...) wrap this.
+
+## `UpdateStats<NX, NZ>`
+
+```cpp
+template <std::size_t NX, std::size_t NZ>
+struct UpdateStats {
+    Vec<NZ> innovation{};
+    Mat<NZ, NZ> S{};
+    Mat<NX, NZ> K{};
+    Scalar nis{};
+    bool ok{true};
+};
+```
+
+`nis` is the normalized innovation squared, `yᵀ S⁻¹ y`, useful for outlier
+gating.
+
+## Build
+
+```cmake
+find_package(kalman REQUIRED)
+target_link_libraries(my_app PRIVATE kalman::kalman)
+```
+
+`kalman::kalman` is mostly an interface (headers); the linkable `libkalman`
+exposes the `linear_recommendation` helper and the version string. Headers
+require C++23.
+
+See [Build](build.md) for CMake options.
+
+---
+
+## File: docs/smoother.md — Smoother
+
+# RTS smoother + Gaussian confidence bands
+
+The **Rauch-Tung-Striebel** smoother computes the posterior mean at every step
+conditioned on **all** measurements — not just the past. Given the forward
+filter's filtered states `x_filt[t]` and predicted states `x_pred[t]`, the
+backward pass produces `x_smooth[t]` that's at least as good as the filtered
+estimate everywhere, and substantially better in the middle of the trajectory
+where future data is now available.
+
+## `kf.smooth(measurements, ...)`
+
+```python
+result = kf.smooth(
+    measurements,
+    delta_t=None,                 # only on templated; runtime Dyn rejects
+    measurement_variance=None,    # only on templated; runtime Dyn rejects
+    record_covariances=False,
+    eps=1e-15,
+)
+result["filtered_states"]   # (N, nx) forward pass
+result["smoothed_states"]   # (N, nx) backward pass
+result["filtered_covariances"]  # (N, nx, nx)  if record_covariances=True
+result["smoothed_covariances"]  # (N, nx, nx)  if record_covariances=True
+result["ok"]                # False if any P_pred was singular
+```
+
+## The algorithm
+
+Forward pass (the usual filter loop):
+
+```
+for t = 0..N-1:
+    x_pred[t], P_pred[t] = predict(x_filt[t-1], P_filt[t-1])
+    x_filt[t], P_filt[t] = correct(x_pred[t], P_pred[t], z[t])
+```
+
+Backward pass (starting from `x_smooth[N-1] = x_filt[N-1]`):
+
+```
+for t = N-2..0:
+    C[t]        = P_filt[t] · Fᵀ · inv(P_pred[t+1])
+    x_smooth[t] = x_filt[t] + C[t] · (x_smooth[t+1] − x_pred[t+1])
+    P_smooth[t] = P_filt[t] + C[t] · (P_smooth[t+1] − P_pred[t+1]) · C[t]ᵀ
+```
+
+`P_smooth[t]` is a strict information improvement over `P_filt[t]` whenever
+`P_pred[t+1]` is full rank.
+
+## `smooth_with_bands(kf, measurements, levels=(0.95,))`
+
+Runs `kf.smooth(record_covariances=True)` and adds per-step Gaussian confidence
+bands at each level you pass:
+
+```python
+result = kalman.smooth_with_bands(
+    kf, measurements,
+    levels=[0.75, 0.90, 0.95, 0.99, 0.999],
+)
+result["levels"]       # (L,) clamped coverage levels actually used
+result["z_scores"]     # (L,) inv_cdf(0.5 * (1 + level))
+result["bands_upper"]  # (N, nx, L) — smoothed mean + z · sqrt(diag P)
+result["bands_lower"]  # (N, nx, L) — smoothed mean − z · sqrt(diag P)
+```
+
+`bands_upper[:, i, k]` is the trajectory of the upper band for state component
+`i` at level `levels[k]`.
+
+The bands assume a Gaussian posterior at each step (the smoother's model) and
+are computed from the **marginal** smoothed variance `P_smoothed[t, i, i]`.
+Cross-time covariance isn't captured; if you need joint bands across time, use
+`record_covariances=True` and combine them yourself.
+
+Levels are clamped to `[1e-6, 1 − 1e-9]` so `level=0.999999` gives finite
+z-scores. `level ≤ 0` or `≥ 1` raises `ValueError`.
+
+## Templated vs runtime Dyn
+
+`smooth` works on every `LinearKalmanFilter(nx, nz)`. The templated path
+supports per-tick `delta_t` and per-tick `measurement_variance` overrides for
+kinematic shapes (`nx == 2*nz` or `nx == 3*nz`). The runtime
+`_DynLinearKalmanFilter.smooth` runs the full forward+RTS but raises
+`ValueError` if `delta_t` or `measurement_variance` is set — those features
+still need a runtime kinematic specialization.
+
+## Cost
+
+Smoothing N ticks costs **2× the forward filter cost** plus a backward pass
+that does one `(nx × nx)` matrix invert and a few small matmuls per tick.
+For `(nx=2, nz=1)` over 10k ticks: ~750 µs total wall-clock on a 2024-era
+laptop; for `(nx=8, nz=8)` over 1k ticks: ~12 ms.
+
+## What it doesn't do
+
+- **Smoothing under nonlinear dynamics.** EKF and UKF don't have `smooth` —
+  the right algorithm there is the URTSS (unscented RTS smoother), not yet in
+  this library.
+- **Two-filter smoothing** (forward + backward + merge, instead of forward
+  + RTS pass). Equivalent in the linear-Gaussian case but more stable under
+  ill-conditioned `Q`. Considered for a future release.
+- **Online smoothing** (fixed-lag). Currently smooth requires the full trace.
+
+---
+
+## File: docs/bank.md — Bank
+
+# `LinearKalmanFilterBank` — K filters sharing dynamics
+
+A bank holds `K` independent linear Kalman filters that share `F`, `Q`, `H`
+and carry their own `x`, `P`, `R`. Internally it stores **structure of
+arrays**, k-inner: instead of K separate `LinearKalmanFilter` instances laid
+out as an array of structs, every per-symbol vector is interleaved so the K
+axis is the innermost dimension.
+
+```
+x_data[i * K + k]               // component i of filter k
+P_data[(i * NX + j) * K + k]    // P_ij of filter k
+R_data[(i * NZ + j) * K + k]    // R_ij of filter k
+```
+
+This is the right layout when you want the compiler to autovectorize across
+the K axis. `predict()` is then `K` independent `F·P·Fᵀ + Q` updates that the
+compiler is happy to SIMD over.
+
+## When to use it
+
+- Per-symbol filters on a basket of K stocks with shared dynamics.
+- Per-pixel trackers on a small image patch.
+- Per-channel detectors where the model is identical but the noise floor isn't.
+
+Wrong tool when:
+
+- Filters need different `F` / `Q` / `H` per symbol — fall back to K separate
+  `LinearKalmanFilter` instances.
+- `K` is small (< 4-ish): the SoA win disappears and a simple list-of-filters
+  is faster.
+
+## Construction
+
+```python
+bank = kalman.LinearKalmanFilterBank(nx=2, nz=1, K=64)
+bank.F = list(np.eye(2).flatten())          # shared (nx, nx)
+bank.Q = list((1e-4 * np.eye(2)).flatten())
+bank.H = [1.0, 0.0]                          # shared (nz, nx)
+
+bank.x = x0.flatten()                        # (K, nx) flat, k-major
+bank.P = P0.flatten()                        # (K, nx, nx) flat, k-major
+bank.R = R0.flatten()                        # (K, nz, nz) flat, k-major
+```
+
+`bank.nx`, `bank.nz`, `bank.K` are read-only ints.
+
+## Per-tick API
+
+```python
+bank.predict(delta_t=None)
+bank.correct(z, eps=1e-15)           # Dyn only; templated uses update()
+bank.update(z, eps=1e-15)            # Dyn only; templated uses update_many
+```
+
+`z` is shape `(K, nz)` flat. The templated bank doesn't expose `correct`
+on its own — call `update_many` with `N=1` if you need a single batched step.
+
+## Batched API
+
+```python
+result = bank.update_many(
+    measurements,                   # (N, K, nz) flat
+    delta_t=None,                   # (N,) for kinematic templated bank only
+    measurement_variance=None,      # (N, K) for nz=1 templated, or (N, K, nz, nz)
+    record_states=False,
+    eps=1e-15,
+)
+result["x"]        # flat (K, nx)
+result["states"]   # (N, K, nx) numpy array if record_states=True
+```
+
+On the templated bank `delta_t` requires `nx == 2*nz` or `nx == 3*nz` and
+applies a kinematic predict per tick. On the Dyn bank both kwargs raise
+`ValueError`.
+
+## Layout quick reference
+
+| Buffer | Python view | Internal C++ (SoA) |
+| --- | --- | --- |
+| `x` | `(K, nx)` flat, k-major | `x_data[i * K + k]` |
+| `P` | `(K, nx, nx)` flat, k-major | `P_data[(i * NX + j) * K + k]` |
+| `R` | `(K, nz, nz)` flat, k-major | `R_data[(i * NZ + j) * K + k]` |
+| `F`, `Q`, `H` | shared, like `LinearKalmanFilter` | one copy |
+
+The Python getters transpose AoS → SoA on read; the setters transpose back on
+write. If you want zero-copy access to the internal buffers, drop into C++.
+
+## NZ=1 fast path
+
+When `nz == 1` the correction loop reduces to a rank-1 update per filter:
+
+```
+v[i] = sum_j H[j] · P[i, j]     # per filter
+S    = R + sum_i H[i] · v[i]    # per filter
+K    = v / S
+x   += K · (z − H · x)
+P   -= K · vᵀ                   # rank-1 outer
+```
+
+Over the K axis this is one fused dot-product + one rank-1 outer, both of
+which the compiler turns into wide SIMD. Per-tick cost scales like
+`O(NX² · K)` with the K loop fully vectorized.
+
+## NZ > 1 path
+
+The Dyn bank's NZ>1 correct falls back to a per-symbol classic Joseph-form
+update — every filter is corrected individually using the same `DynLinearKF`
+math the standalone filter uses. The templated bank for the kept pairs has a
+specialized full Joseph form that fans out across K.
+
+---
+
+## File: docs/tuning.md — Tuning
+
+# Tuning filter parameters from data
+
+`kalman.LinearKalmanTuner` and friends are thin Python wrappers over a C++
+heuristic that fits `Q`, `R`, and the initial covariance from a sample trace.
+
+```python
+import kalman
+
+data = np.asarray(price_ticks, dtype=float)
+params = kalman.LinearKalmanTuner(nx=2, nz=1).update(data)
+# params is a NamedTuple-shaped object; splat it into the factory
+kf = kalman.LinearKalmanFilter(*params)
+```
+
+The returned struct is a `NamedTuple` with the fields the factory accepts in
+positional order, so `LinearKalmanFilter(*params)` always works.
+
+## Tuner classes
+
+| Tuner | For filter | Returns |
+| --- | --- | --- |
+| `LinearKalmanTuner(nx, nz, model="auto")` | `LinearKalmanFilter` | `(nx, nz, x, P, F, Q, H, R)` |
+| `ExtendedKalmanTuner(nx, nz)` | `ExtendedKalmanFilter` | `(nx, nz, x, P, Q, R)` |
+| `IteratedExtendedKalmanTuner(nx, nz)` | `IteratedExtendedKalmanFilter` | same as EKF |
+| `UnscentedKalmanTuner(nx, nz)` | `UnscentedKalmanFilter` | `(nx, nz, x, P, Q, R, alpha, beta, kappa)` |
+| `EnsembleKalmanTuner(nx, nz, ensemble_size=8)` | `EnsembleKalmanFilter` | `(nx, nz, ensemble_size, members, R)` |
+| `RangeBearingEKF2DTuner(...)` | `RangeBearingEKF2D` | parameters for the factory |
+
+Each has a matching `…Tuning` NamedTuple that you can access directly if you
+don't want to splat:
+
+```python
+tuning = kalman.LinearKalmanTuner(2, 1).update(data)
+tuning.Q
+# (Q matrix as flat list)
+```
+
+## What the tuner does
+
+The C++ helper `linear_recommendation()` estimates:
+
+1. **`R`**: empirical measurement-noise variance from the high-frequency
+   residuals of a smoothed reference signal.
+2. **`Q`**: process noise that explains the residual energy after removing the
+   measurement noise contribution.
+3. **`x`, `P`**: initialize at the first sample's value with a covariance
+   inflated from the measured variance.
+4. **`F`, `H`**: chosen by the requested `model` (random walk, constant
+   velocity, constant acceleration, or auto-detect).
+
+It's a heuristic — fine for a first cut, expect to tune by hand for
+production. The `minimum_variance` floor keeps `R` and `Q` from collapsing
+when the trace is short or pathological.
+
+## Per-tick `delta_t` for tuning
+
+For unevenly-sampled traces:
+
+```python
+tuning = kalman.LinearKalmanTuner(2, 1).update(data, delta_t=dts)
+```
+
+The tuner advances its internal reference with the same per-tick `delta_t`
+the filter will see at runtime — useful for kinematic shapes.
+
+## Nonlinear tuners
+
+`ExtendedKalmanTuner`, `IteratedExtendedKalmanTuner`,
+`UnscentedKalmanTuner`, `EnsembleKalmanTuner` fit `Q` and `R` against a
+**linearized** model of the trace. You still need to supply transition /
+measurement callbacks at runtime — the tuner doesn't try to learn the model
+structure, only the noise covariances.
+
+For UKF, the returned tuning also includes `alpha`, `beta`, `kappa` set to
+the standard Gaussian-state defaults; override them post-fit if you have a
+reason.
+
+For EnKF, the tuning includes initial `members` sampled from `N(x0, P0)`.
+Each ensemble member is a perturbation around the data's first sample.
+
+---
+
+## File: docs/dispatch.md — Dispatch
+
+# Dispatch — templated vs runtime-sized; ISA backends
+
+`fast-kalman` has two orthogonal dispatch layers, both invisible at the user
+API surface. Code that calls `kalman.LinearKalmanFilter(nx, nz)` doesn't have
+to know either is happening.
+
+## Layer 1 — templated vs runtime-sized C++ classes
+
+The library has fixed-size C++ templates (`LinearKalmanFilter<NX, NZ>`,
+`AdaptiveKalmanFilter<NX, NZ>`, `LinearKalmanFilterBank<NX, NZ>`) and a single
+runtime-sized class per filter kind (`DynLinearKalmanFilter`,
+`DynAdaptiveKalmanFilter`, `DynLinearKalmanFilterBank`, etc.) backed by
+`std::vector<double>`.
+
+The Python factory picks based on `(nx, nz)`:
+
+| (nx, nz) | Python returns |
+| --- | --- |
+| `(1,1), (2,1), (3,1), (4,2), (4,4), (6,2), (6,3), (8,4), (8,8)` | templated `_LinearKalmanFilter_NX_NZ` |
+| anything else | `_DynLinearKalmanFilter` |
+
+The 9 kept pairs are the Tier 1 + Tier 2 shapes the finance benchmark workload
+hits. They get the full compiler unroll / autovectorize treatment. Everything
+else uses runtime loop bounds — slower per call (~2-5× depending on shape) but
+still C++; no Python loop on the hot path.
+
+EKF, IteratedEKF, UKF, EnKF, and `RangeBearingEKF2D` are **always**
+runtime-sized in the binding. Their per-step Python callbacks dominate the
+per-tick budget; specializing them per `(NX, NZ)` was pure compile-cost.
+
+### Why the trim
+
+Before v0.3.0 the binding instantiated `nb::class_<>` for every filter kind ×
+every `(nx, nz)` ∈ `[1..8] × [1..8]`. Compiling `bindings.cpp` cost several GB
+of RAM and OOM-killed on small build machines. v0.3.0 brought peak RSS down to
+~937 MB single-threaded with no observable speed regression on the 9 kept
+shapes.
+
+### Which class did I get?
+
+```python
+kf = kalman.LinearKalmanFilter(2, 1)
+type(kf).__name__   # '_LinearKalmanFilter_2_1' — templated
+kf = kalman.LinearKalmanFilter(5, 3)
+type(kf).__name__   # '_DynLinearKalmanFilter' — runtime
+```
+
+Both expose the same predict / correct / update / update_many / smooth API
+surface and accept the same x, P, F, Q, H, R property setters.
+
+### When runtime-sized isn't enough
+
+`delta_t=` and `measurement_variance=` overrides on `update_many` / `smooth`
+are only implemented on the templated path right now. The Dyn class raises
+`ValueError` if you pass them. If you need varying-dt on a non-kept dim, file
+an issue — the kinematic predict path is in scope for a future release.
+
+## Layer 2 — ISA backend at import time
+
+The wheel ships one Python module per ISA backend (`_core_generic`,
+`_core_x86_avx`, `_core_x86_avx2`, `_core_x86_avx512`,
+`_core_linux_aarch64_sve`, …). All compile from the same `bindings.cpp` +
+`kalman.cpp` translation units with different `-march=` flags. We don't write
+any manual SIMD intrinsics; the win comes from `-march=` letting gcc 16
+autovectorize the small `Vec` / `Mat` templates for the target ISA.
+
+`python/kalman/__init__.py` walks a priority list at import time and picks
+the first module whose features the host CPU supports:
+
+```
+avx512              X86_AVX512F          (Skylake-X / Ice Lake+, 2017)
+avx2                X86_AVX2 + X86_FMA   (Haswell+, 2013)
+avx                 X86_AVX              (Sandy/Ivy Bridge, 2011-2013)
+linux_aarch64_sve   ARM_SVE
+linux_aarch64_asimd ARM_ASIMD
+macos_arm64_neon    ARM_ASIMD
+loongarch_lasx      LA_LASX
+loongarch_lsx       LA_LSX
+powerpc64_vsx       PPC_VSX
+generic             (always wins as a fallback)
+```
+
+Feature detection runs through `goblin-cpu-features`, which is a tiny runtime
+dependency.
+
+Inspect what got picked:
+
+```python
+import kalman
+kalman.backend()
+# 'avx512'
+
+kalman.available_backends()
+# [('avx512', True, True), ('avx2', True, True), ('avx', True, True),
+#  ('generic', True, True), ...]
+# (short_name, compiled_into_wheel, supported_by_host)
+```
+
+## Both layers in one diagram
+
+```
+user calls kalman.LinearKalmanFilter(nx, nz)
+                │
+                ▼
+  ┌─────────────────────────────────┐
+  │ python/kalman/__init__.py       │   import-time SIMD pick
+  │ _core = _select_backend()       │   (Layer 2)
+  └─────────────────────────────────┘
+                │
+                ▼
+  _core.LinearKalmanFilter(nx, nz)
+                │
+                ▼
+  ┌─────────────────────────────────┐
+  │ construct_linear_dispatch       │   per-call shape pick
+  │ in src/python/bindings.cpp      │   (Layer 1)
+  └─────────────────────────────────┘
+            ┌───┴───┐
+   kept?    │       │ no
+   yes      ▼       ▼
+  _LinearKF  _DynLinearKalmanFilter
+   _NX_NZ
+   (templated)   (runtime-sized)
+```
+
+---
+
+## File: docs/build.md — Build
+
+# Build
+
+## Python wheels
+
+`pip install fast-kalman` pulls a `cp312-abi3-<plat>` wheel. ABI3 means one
+wheel runs on every CPython ≥ 3.12 — no per-version `cp312-cp312` /
+`cp313-cp313` matrix.
+
+The wheel contains one `_core_<backend>` extension module per ISA tier the
+target platform supports (see [Dispatch](dispatch.md)). At import time
+`python/kalman/__init__.py` picks the best one for the host CPU via
+`goblin-cpu-features`.
+
+## Building from source
+
+```sh
+git clone …
+cd fast-kalman
+pip install --no-build-isolation .
+```
+
+`pip install` invokes scikit-build-core, which runs CMake under the hood. The
+build is single-threaded by default — the templated bindings.cpp is heavy
+enough that `-j N` can OOM on smaller machines. Increase `-j` only if you
+have RAM to spare.
+
+## CMake options
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `KALMAN_BUILD_PYTHON` | `OFF` | Build the nanobind extension modules |
+| `KALMAN_BUILD_TESTS` | `OFF` | Build the C++ smoke test |
+| `KALMAN_TARGET_ARCH` | empty | `-march=<value>` for the C++ library (not the Python modules) |
+| `CMAKE_BUILD_TYPE` | `Release` if not set | `Release` forces `-O3`; CMake's default for single-config generators is `""` which means `-O0` |
+
+`KALMAN_TARGET_ARCH` accepts the standard GCC/Clang target names
+(`x86-64-v3`, `x86-64-v4`, `haswell`, `znver4`, `neoverse-v1`, …). Do **not**
+pass `native` if you intend to distribute the binary — `-march=native` bakes
+in the build host's ISA. The Python wheel intentionally builds multiple
+backends with `-march=` baked per backend, not `native`.
+
+```sh
+cmake -B build -DKALMAN_BUILD_PYTHON=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 1
+```
+
+## Multi-backend layout
+
+`CMakeLists.txt` calls `kalman_add_backend(name, "-march=…")` once per ISA
+tier. Each backend compiles the same `bindings.cpp` + `kalman.cpp` with a
+unique `-march=` flag and a unique `KALMAN_MODULE_NAME` define so the
+`NB_MODULE(name, m)` macro emits a different module name per build:
+
+```
+_core_generic        no -march=
+_core_x86_avx        -march=sandybridge
+_core_x86_avx2       -march=x86-64-v3
+_core_x86_avx512     -march=x86-64-v4
+
+_core_linux_aarch64_asimd  -march=armv8-a+simd
+_core_linux_aarch64_sve    -march=armv8.2-a+sve
+
+_core_macos_arm64_neon     -mcpu=apple-m1
+
+_core_linux_loongarch64_lsx    -mlsx
+_core_linux_loongarch64_lasx   -mlsx -mlasx
+
+_core_linux_powerpc64_vsx      -mcpu=power8 -mvsx
+```
+
+Adding a new backend means a new `kalman_add_backend(...)` row in
+`CMakeLists.txt` and a new `_BACKENDS` entry in `python/kalman/__init__.py`.
+
+## abi3 (`Py_LIMITED_API`)
+
+`nanobind_add_module(... STABLE_ABI ...)` and `requires-python = ">=3.12"` in
+`pyproject.toml` together produce a `cp312-abi3-<plat>` wheel that runs on
+3.12, 3.13, 3.14, … The wheel tag follows automatically from
+`wheel.py-api = "cp312"` in `[tool.scikit-build]`.
+
+The runtime cost is small (a couple of % slower nb::class_ dispatch at the
+extreme microbenchmark scale) and the maintenance saving is large — one wheel
+per platform instead of one per (CPython minor × platform).
+
+## Platforms that don't ship on PyPI yet
+
+LoongArch64 and ppc64le wheels are built and attached to GitHub Releases until
+PyPI starts accepting those tags. Install from the release URL:
+
+```sh
+pip install https://github.com/…/releases/download/v0.3.0/fast_kalman-0.3.0-cp312-abi3-manylinux_2_28_loongarch64.whl
+```
+
+## Toolchain notes
+
+- **GCC ≥ 13** (C++23 needed). Clang ≥ 16 also works.
+- **MSVC**: builds, but no `-march=` knob is wired through; `Py_LIMITED_API`
+  works the same way.
+- **Loongson new-world** ships its own libstdc++; the CMakeLists static-links
+  it via `-static-libstdc++ -static-libgcc` for the LoongArch backends.
+- **POWER8**: pyenv-installed Python is the easiest path. The system Python
+  has unrelated pyexpat issues on some distros.
+
+---
+
+## File: docs/benchmarks.md — Benchmarks
+
+# Benchmarks
+
+The numbers below are from the project's own benchmark harness. Reproduce with:
+
+```sh
+python benchmarks/benchmark_finance_shapes.py
+python benchmarks/benchmark_cpp_core.py --nx=2 --nz=1 --opencv=always
+```
+
+The headline is in the [changelog](../CHANGELOG.md#headline-benchmark-numbers).
+
+## Per-call (Python, finance shapes)
+
+| shape | fast-kalman | cv2 | speedup |
+| --- | ---: | ---: | ---: |
+| 1×1 random walk | 394 ns | 3090 ns | 7.8× |
+| 2×1 constant velocity | 402 ns | 3073 ns | 7.6× |
+| 3×1 constant acceleration | 415 ns | 3115 ns | 7.5× |
+| 4×2 pairs CV | 457 ns | 3346 ns | 7.3× |
+| 6×3 basket CV | 649 ns | 3624 ns | 5.6× |
+| 4×4 factor model | 616 ns | 3457 ns | 5.6× |
+| 8×8 factor model | 1747 ns | 4656 ns | 2.7× |
+
+## C++-direct (no Python on either side)
+
+| shape | fast-kalman | `cv::KalmanFilter` | speedup |
+| --- | ---: | ---: | ---: |
+| 1×1 | 10 ns | 2459 ns | 235× |
+| 2×1 | 20 ns | 2533 ns | 125× |
+| 3×1 | 30 ns | 2618 ns | 86× |
+| 4×2 | 68 ns | 3071 ns | 45× |
+| 6×3 | 226 ns | 3456 ns | 15× |
+| 4×4 | 181 ns | 3607 ns | 20× |
+| 8×8 | 1143 ns | 8513 ns | 7× |
+
+## Batched (Python, stock-trades hot path)
+
+`NX=2, NZ=1`, varying `delta_t` and `measurement_variance` per tick, 200k ticks:
+
+| Path | ns/tick | vs. cv2 per-tick |
+| --- | ---: | ---: |
+| `cv2.KalmanFilter` per tick | 3495 | 1.0× |
+| `kf.update(z, dt, mvar)` + `kf.x[1]` read | 314 | 11.1× |
+| `kf.update_many(zs, delta_t=…, measurement_variance=…)` | 26 | 134× |
+| `kf.update_many(…, record_states=True)` | 31 | 113× |
+
+## Templated vs runtime Dyn
+
+A (5, 3) filter doesn't have a templated specialization in v0.3.0 — it
+returns a `_DynLinearKalmanFilter`. Microbenchmark per-step cost:
+
+| shape | templated path | Dyn path | slowdown |
+| --- | ---: | ---: | ---: |
+| 4×2 (templated) | 76 ns | n/a | — |
+| 5×3 (Dyn only) | n/a | 240 ns | n/a |
+| 6×3 (templated) | 226 ns | 350 ns* | 1.55× |
+
+*estimated; the 6×3 Dyn path was measured before it became a kept pair. The
+Dyn slowdown for the 9 kept pairs ranges 1.5–3× depending on shape; for
+shapes that don't autovectorize well to begin with (large `nx`), the gap
+narrows.
+
+If a shape you care about is consistently in the Dyn path and you want a
+templated specialization, file an issue with the shape and the benchmark you
+care about.
+
+## What the benchmarks don't measure
+
+- **Cold-start** import time. The multi-ISA dispatch adds ~10 ms to
+  `import kalman` on first import; subsequent imports are cached.
+- **Multi-threaded throughput**. `update_many` releases the GIL when
+  `return_stats=False`; numbers above are single-threaded.
+- **Allocation pressure**. `update`'s return value is a lazy stats handle, not
+  a dict — that's where the per-call savings live in v0.2+. See the CHANGELOG.

@@ -1,0 +1,19 @@
+# Documentation image assets — keep blob bandwidth out of normal clones by
+# routing all docs/ image assets through Git LFS. Initialize once with
+# `git lfs install` after cloning, then add PNG/etc. files under docs/img/
+# normally — `git add` will pick up the LFS filter automatically.
+docs/img/**/*.png filter=lfs diff=lfs merge=lfs -text
+docs/img/**/*.jpg filter=lfs diff=lfs merge=lfs -text
+docs/img/**/*.jpeg filter=lfs diff=lfs merge=lfs -text
+docs/img/**/*.gif filter=lfs diff=lfs merge=lfs -text
+docs/img/**/*.webp filter=lfs diff=lfs merge=lfs -text
+docs/img/**/*.ico filter=lfs diff=lfs merge=lfs -text
+
+# Easter-egg PNGs that the user keeps under html/ alongside the generated
+# (gitignored) .html files. Also LFS-routed.
+html/**/*.png filter=lfs diff=lfs merge=lfs -text
+html/**/*.jpg filter=lfs diff=lfs merge=lfs -text
+html/**/*.jpeg filter=lfs diff=lfs merge=lfs -text
+html/**/*.gif filter=lfs diff=lfs merge=lfs -text
+html/**/*.webp filter=lfs diff=lfs merge=lfs -text
+html/**/*.ico filter=lfs diff=lfs merge=lfs -text
